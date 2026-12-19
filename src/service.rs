@@ -234,8 +234,13 @@ impl Service {
         url: &Uri,
         timeout_secs: u32,
     ) -> Result<(String, impl Stream<Item = Result<HashMap<String, String>>>)> {
-        let addr = utils::get_local_addr()?;
-        let listener = TcpListener::bind(addr).await?;
+        // The address the device reaches us at; the first private IPv4 address if
+        // the route can't be found.
+        let ip = match utils::local_addr_for(url).await {
+            Ok(ip) => ip,
+            Err(_) => std::net::IpAddr::V4(*utils::get_local_addr()?.ip()),
+        };
+        let listener = TcpListener::bind((ip, 0)).await?;
 
         let addr = format!("http://{}", listener.local_addr()?);
 

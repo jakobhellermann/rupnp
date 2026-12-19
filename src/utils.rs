@@ -4,7 +4,7 @@ use http_body_util::BodyExt;
 use if_addrs::{get_if_addrs, Interface};
 use roxmltree::{Document, Node};
 #[cfg(feature = "subscribe")]
-use std::net::{IpAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 pub(crate) trait HttpResponseExt: Sized {
     fn err_if_not_200(self) -> Result<Self>;
@@ -117,6 +117,79 @@ pub fn get_local_addr() -> Result<SocketAddrV4> {
         .find(|x| x.is_private())
         .ok_or(Error::NoLocalInterfaceOpen)
         .map(|addr| SocketAddrV4::new(addr, 0))
+}
+
+/// Returns the local address a device at `url` can reach this host at: the source
+/// address of the route to the device.
+///
+/// This is the address to put into an event subscription's `CALLBACK`. Unlike
+/// [`get_local_addr`], it picks the right interface on hosts with several (e.g. a
+/// container bridge or a VPN next to the LAN), and it works for IPv6 devices.
+/// No packet is sent: connecting a UDP socket only selects the route.
+#[cfg(feature = "subscribe")]
+pub async fn local_addr_for(url: &http::Uri) -> Result<IpAddr> {
+    let host = url.host().ok_or(Error::NoLocalInterfaceOpen)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_u16().unwrap_or(80);
+    let mut last_err = None;
+    for peer in tokio::net::lookup_host((host, port)).await? {
+        match local_addr_towards(peer).await {
+            Ok(ip) => return Ok(ip),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or(Error::NoLocalInterfaceOpen))
+}
+
+#[cfg(feature = "subscribe")]
+async fn local_addr_towards(peer: SocketAddr) -> Result<IpAddr> {
+    let unspecified: IpAddr = match peer {
+        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let socket = tokio::net::UdpSocket::bind(SocketAddr::new(unspecified, 0)).await?;
+    socket.connect(peer).await?;
+    let ip = socket.local_addr()?.ip();
+    if ip.is_unspecified() {
+        return Err(Error::NoLocalInterfaceOpen);
+    }
+    Ok(ip)
+}
+
+#[cfg(all(test, feature = "subscribe"))]
+mod local_addr_tests {
+    use super::local_addr_for;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[tokio::test]
+    async fn the_route_to_a_device_on_this_host_starts_at_loopback() {
+        let url = "http://127.0.0.1:1400/xml/device_description.xml"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            local_addr_for(&url).await.unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_devices_get_an_ipv6_address() {
+        // Skipped where the host has no IPv6 loopback.
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            return;
+        }
+        let url = "http://[::1]:1400/desc.xml".parse().unwrap();
+        assert_eq!(
+            local_addr_for(&url).await.unwrap(),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        );
+    }
+
+    #[tokio::test]
+    async fn host_names_are_resolved() {
+        let url = "http://localhost/desc.xml".parse().unwrap();
+        assert!(local_addr_for(&url).await.unwrap().is_loopback());
+    }
 }
 
 #[cfg(test)]
